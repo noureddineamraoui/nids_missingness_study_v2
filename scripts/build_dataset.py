@@ -15,7 +15,7 @@ from toniot_study.dataset import build_dataset  # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", default="toniot", help="toniot | unsw_nb15")
+    ap.add_argument("--dataset", default="toniot", help="toniot | unsw_nb15 | cic_diad* | edgeiiot")
     ap.add_argument("--data-root", required=True,
                     help="folder with the dataset CSVs (searched recursively): Network_dataset_*.csv for "
                          "toniot, UNSW-NB15_1..4.csv for unsw_nb15")

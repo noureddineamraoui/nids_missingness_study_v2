@@ -388,7 +388,25 @@ CIC_DIAD_CLEAN = _diad_spec(
     extra_note=" Clean label set: benign + the 5 flood folders whose flows are attack-dominated; "
                "flows sharing a (src, dst, dport, proto) tuple with benign captures removed from attack classes.")
 
-SPECS = {s.name: s for s in (TONIOT, UNSW_NB15, CIC_DIAD, CIC_DIAD_SUBTYPE, CIC_DIAD_CLEAN)}
+# ---------------------------------------------------------------------------
+# Edge-IIoTset as Zeek flows (built from its pcaps by notebooks/07_edge_iiotset_prep.ipynb)
+# ---------------------------------------------------------------------------
+def _edge_files(root: Path):
+    files = [p for p in Path(root).rglob("*.csv") if re.match(r"edge_flows_\d+\.csv$", p.name.lower())]
+    return sorted(files, key=lambda p: int(re.findall(r"\d+", p.name)[-1]))
+
+
+EDGEIIOT = DatasetSpec(
+    name="edgeiiot", groups=TON_GROUPS, text_cols=TON_TEXT,
+    id_cols=["src_ip", "src_port", "dst_ip", "dst_port"], extra_excluded=["uid", "http_referrer", "pcap"],
+    find_files=_edge_files, read_chunks=_ton_read,
+    target_col="type", label_col="label", ts_col="ts",
+    normalize_target=lambda s: s.str.strip().str.lower(),
+    primary_group="conn", key_features=None,
+    notes="Edge-IIoTset pcaps processed with Zeek into the TON_IoT network schema (conn joined with "
+          "dns/http/ssl/weird by uid); labels from the authors' per-packet attack CSVs by IP pair.")
+
+SPECS = {s.name: s for s in (TONIOT, UNSW_NB15, CIC_DIAD, CIC_DIAD_SUBTYPE, CIC_DIAD_CLEAN, EDGEIIOT)}
 
 
 def get_spec(name: str) -> DatasetSpec:

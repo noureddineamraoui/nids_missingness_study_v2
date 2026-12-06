@@ -7,6 +7,11 @@ Scenarios (rate = target fraction of affected cells / rows):
   group:<g>       a fraction `rate` of flows lose every feature of group g (log record lost)
   burst[:<g>]     time-contiguous outages: blocks of `window` consecutive flows (in ts order)
                   lose all features (or group g) until ~rate of flows are affected
+  <scenario>~struct
+                  silent loss: the same mask, but the cells are written with the value the log uses
+                  when it has no record for the flow (Zeek '-' for text fields, the matching numeric
+                  code) instead of NaN, so nothing downstream can see that data are missing.
+                  Paired with the NaN version (same random mask).
   mnar            numeric features of the primary group (TON_IoT: conn): larger values more likely missing
                   (p = clip(2*rate*rank, 0, 1); mean ~ rate for rate <= 0.5)
 
@@ -18,6 +23,8 @@ Attacker-induced missingness (WP6; make_adv_mask, needs the labels):
                     <group>              every feature of a group (e.g. adv:@primary)
                     rand30               a random 30% of the cells of each manipulated flow
                     all                  every feature (only the flow record itself survives)
+                    counts               the packet and byte counters (COUNT_FEATURES): a black-box
+                                         attacker who knows no model and no feature ranking
                   +bg<b>: the same target features are also missing in a random fraction b of ALL
                   flows (benign logging failures the attacker can hide among), so "anything missing"
                   is no longer a give-away.
@@ -26,6 +33,24 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+
+# packet and byte counters per dataset vocabulary (Zeek conn / UNSW-NB15 Argus / CICFlowMeter)
+COUNT_FEATURES = ["src_bytes", "dst_bytes", "missed_bytes", "src_pkts", "src_ip_bytes", "dst_pkts",
+                  "dst_ip_bytes",
+                  "sbytes", "dbytes", "spkts", "dpkts",
+                  "totalfwdpacket", "totalbwdpackets", "totallengthoffwdpacket", "totallengthofbwdpacket",
+                  "subflowfwdpackets", "subflowfwdbytes", "subflowbwdpackets", "subflowbwdbytes"]
+
+
+def split_struct(name: str) -> tuple[str, bool]:
+    """'group:dns~struct' -> ('group:dns', True); 'adv:dns~struct+bg0.1' -> ('adv:dns+bg0.1', True);
+    other names -> (name, False)."""
+    struct = "~struct" in name
+    base = name.replace("~struct", "")
+    if "~" in base:
+        raise ValueError(f"unknown scenario suffix in {name} (only ~struct)")
+    return base, struct
 
 
 def parse_scenario(name: str) -> tuple[str, str | None]:
@@ -101,6 +126,10 @@ def make_adv_mask(name: str, rate: float, X: pd.DataFrame, y, group_of: dict, ke
         tgt = [col_idx[f] for f in feats]
     elif target == "all":
         tgt = list(range(len(cols)))
+    elif target == "counts":
+        tgt = [col_idx[c] for c in COUNT_FEATURES if c in col_idx]
+        if not tgt:
+            raise ValueError("adv:counts: no packet or byte counters in the dataset")
     elif target.startswith("rand"):
         rand_frac = int(target[4:]) / 100
         tgt = list(range(len(cols)))
@@ -125,4 +154,15 @@ def apply_mask(X: pd.DataFrame, mask: np.ndarray) -> pd.DataFrame:
     for j, c in enumerate(X.columns):
         if mask[:, j].any():
             Xm.loc[mask[:, j], c] = np.nan
+    return Xm
+
+
+def apply_struct(X: pd.DataFrame, mask: np.ndarray, values: dict) -> pd.DataFrame:
+    """Silent loss: masked cells get values[col] (the log's 'no record' code), not NaN."""
+    Xm = X.copy()
+    for j, c in enumerate(X.columns):
+        if mask[:, j].any():
+            if c not in values:
+                raise ValueError(f"no structural value for column {c}")
+            Xm.loc[mask[:, j], c] = values[c]
     return Xm

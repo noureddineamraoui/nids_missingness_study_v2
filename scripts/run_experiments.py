@@ -29,7 +29,8 @@ def main():
     ap.add_argument("--seeds", nargs="+", type=int)
     ap.add_argument("--rates", nargs="+", type=float)
     ap.add_argument("--scenarios", nargs="+",
-                    help="mcar | mnar | group:<conn|dns|ssl|http|weird> | burst[:group] | feature:<name>")
+                    help="mcar | mnar | group:<conn|dns|ssl|http|weird> | burst[:group] | feature:<name> | "
+                         "adv:<target>[+bg<b>]; add ~struct for silent loss (structural codes, not NaN)")
     ap.add_argument("--strategies", nargs="+",
                     help=f"{STRATEGIES}, mice, missforest, dae, or knn_<N> (KNN with N reference rows)")
     ap.add_argument("--inject", nargs="+", help="test | both | train@<rate> (e.g. train@0.3)")
@@ -43,6 +44,8 @@ def main():
     ap.add_argument("--knn-backend", choices=["auto", "torch", "sklearn"], default="auto",
                     help="auto = PyTorch KNN on CUDA if available, else scikit-learn")
     ap.add_argument("--no-class-weight", action="store_true")
+    ap.add_argument("--save-preds", action="store_true",
+                    help="write per-flow predictions to <out-dir>/preds (for window-level analysis)")
     ap.add_argument("--summarize-only", action="store_true")
     a = ap.parse_args()
     if not a.summarize_only:
@@ -53,6 +56,8 @@ def main():
                   strategies=a.strategies, inject=a.inject, max_train=a.max_train,
                   knn_ref=a.knn_ref, burst_window=a.burst_window, strong_fit_rows=a.strong_fit_rows)
         kw.update(device=a.device, knn_backend=a.knn_backend)
+        if a.save_preds:
+            kw.update(save_preds=True)
         cfg = ExpConfig.from_preset(a.preset, **kw)
         if a.no_class_weight:
             cfg.class_weight = None

@@ -24,7 +24,7 @@ import sklearn
 from sklearn.metrics import accuracy_score, f1_score, recall_score
 
 from .features import KEY_FEATURES, LABEL, TARGET
-from .missingness import apply_mask, make_adv_mask, make_mask
+from .missingness import apply_mask, apply_struct, make_adv_mask, make_mask, split_struct
 from .recovery import STRATEGIES, Encoder, Imputer, parse_strategy
 from .strong_imputers import STRONG
 from .models import MODELS, make_model as _make_model
@@ -122,6 +122,27 @@ PRESETS.update({
                            scenarios=["mcar", "group:@primary"],
                            strategies=["median", "knn"] + STRONG, inject=["train@0.3"]),
     "quick_gpu": dict(PRESETS["quick"], models=["xgb", "mlp"]),
+    # Major revision R1: silent (structural-code) vs visible (NaN) loss of application-layer logs.
+    # Same random masks for both versions (the ~struct suffix does not change the seed).
+    "silent": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0, 1, 2],
+                   rates=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                   scenarios=["group:dns", "group:dns~struct", "group:http", "group:http~struct",
+                              "group:ssl", "group:ssl~struct"],
+                   strategies=["median", "knn", "missforest", "indicator", "native"], inject=["test"]),
+    # R2: weaker attackers. Capability (i): app-layer fields of the attacker's own hosts; black box:
+    # packet and byte counters only (no model or ranking knowledge). With and without benign cover.
+    "adv_weak": dict(models=["dt", "rf", "hgb", "xgb", "mlp"], seeds=[0, 1, 2],
+                     rates=[0.0, 0.25, 0.5, 0.75, 1.0],
+                     scenarios=["adv:counts", "adv:counts+bg0.1"],
+                     strategies=["median", "knn", "missforest", "dae", "indicator", "native"],
+                     inject=["test"], feature_full_loss=False),
+    # R3: the 15% all-row training regime as a defence (does a moderate share defend like half-row?)
+    "adv_defence15": dict(models=["dt", "hgb", "xgb"], seeds=[0, 1, 2],
+                          rates=[0.0, 0.25, 0.5, 0.75, 1.0],
+                          scenarios=["adv:top3", "adv:@primary", "adv:all", "adv:top3+bg0.1",
+                                     "adv:@primary+bg0.1"],
+                          strategies=["median", "missforest", "dae", "indicator", "native"],
+                          inject=["train@0.15/mcar"], feature_full_loss=False),
 })
 
 
@@ -174,6 +195,7 @@ class ExpConfig:
     device: str = "auto"                 # auto | cuda | cpu  (xgb, mlp, torch KNN)
     knn_backend: str = "auto"            # auto (torch on CUDA, else sklearn) | torch | sklearn
     strong_fit_rows: int = 20000         # training rows used to fit mice / missforest (dae: >= 50k)
+    save_preds: bool = False             # write per-flow predictions (preds/*.npz) for window analysis
 
     @classmethod
     def from_preset(cls, name, **kw):
@@ -308,11 +330,13 @@ class Runner:
                     raise ValueError(f"{tok}: only {len(self.key)} key features in metadata")
                 return self.key[i]
             return tok
+        scen, struct = split_struct(scen)
+        sfx = "~struct" if struct else ""
         kind, _, arg = scen.partition(":")
         if not arg:
-            return kind
+            return kind + sfx
         tgt, plus, extra = arg.partition("+")  # adv:@primary+bg0.1
-        return f"{kind}:{rep(tgt)}{plus}{extra}"
+        return f"{kind}:{rep(tgt)}{plus}{extra}{sfx}"
 
     # ------------------------------------------------------------------
     def _fit(self, model, seed, Xtr_t, ytr, key=None):
@@ -346,8 +370,39 @@ class Runner:
         out["alarm_normal_fpr"] = round(float(flag[~att].mean()), 5) if (~att).any() else np.nan
         return out
 
+    def _struct_values(self) -> dict:
+        """Per column, the value the log writes when it has no record for the flow: the most common
+        encoded value among training flows where every text field of the column's group is '-'
+        (Zeek's 'no record'); columns of groups without text fields: the training mode."""
+        if getattr(self, "_struct_vals", None) is None:
+            X, vals = self.Xtr, {}
+            groups = {}
+            for col in X.columns:
+                groups.setdefault(self.group_of.get(col), []).append(col)
+            for g, cols in groups.items():
+                cat = [col for col in cols if col in self.cat and "-" in self.enc.maps.get(col, {})]
+                absent = np.ones(len(X), bool)
+                for col in cat:
+                    absent &= (X[col].to_numpy() == self.enc.maps[col]["-"])
+                if not cat or absent.sum() < 50:
+                    absent = np.ones(len(X), bool)
+                for col in cols:
+                    v = X.loc[absent, col].dropna()
+                    vals[col] = float(v.mode().iloc[0]) if len(v) else 0.0
+            self._struct_vals = vals
+            log("Structural ('no record') values: " + ", ".join(f"{k}={v:g}" for k, v in vals.items()
+                                                                if self.group_of.get(k) != self.primary))
+        return self._struct_vals
+
+    def _apply(self, scen, X, mask):
+        """NaN for visible loss; the log's 'no record' value for silent loss (~struct)."""
+        if split_struct(scen)[1]:
+            return apply_struct(X, mask, self._struct_values())
+        return apply_mask(X, mask)
+
     def _mask(self, scen, rate, X, ts, y, rng):
         """-> (mask, manipulated attack rows or None)."""
+        scen = split_struct(scen)[0]
         if scen.startswith("adv:"):
             return make_adv_mask(scen, rate, X, y, self.group_of, self.key, rng)
         return make_mask(scen, rate, X, ts, self.group_of, self.num, rng, self.cfg.burst_window,
@@ -448,25 +503,26 @@ class Runner:
             for seed in c.seeds:
                 for scen in c.scenarios:
                     for rate in self._rates(scen):
+                        base = split_struct(scen)[0]  # same mask for the NaN and ~struct versions
                         mte, self._adv_rows = self._mask(scen, rate, self.Xte, self.ts_te, self.yte,
-                                                         _rng(seed, scen, rate, 1))
-                        Xte_m = apply_mask(self.Xte, mte)
+                                                         _rng(seed, base, rate, 1))
+                        Xte_m = self._apply(scen, self.Xte, mte)
                         mode, r_train = parse_inject(inject)
                         if mode == "both":
                             mtr, _ = self._mask(scen, rate, self.Xtr, self.ts_tr, self.ytr,
-                                                _rng(seed, scen, rate, 0))
-                            Xtr_m = apply_mask(self.Xtr, mtr)
+                                                _rng(seed, base, rate, 0))
+                            Xtr_m = self._apply(scen, self.Xtr, mtr)
                         elif mode == "train_fixed":
                             scen_tr = self._resolve(inject_train_scenario(inject) or scen)
                             tk = (inject, seed, scen_tr, r_train)
                             if self._train_mask_key != tk:
                                 mtr, _ = self._mask(scen_tr, r_train, self.Xtr, self.ts_tr, self.ytr,
-                                                    _rng(seed, scen_tr, r_train, 0))
+                                                    _rng(seed, split_struct(scen_tr)[0], r_train, 0))
                                 rows = inject_rows(inject)
                                 if rows is not None:
                                     keep = _rng(seed, scen_tr, r_train, 2).random(len(mtr)) < rows
                                     mtr = mtr & keep[:, None]
-                                self._train_mask = (mtr, apply_mask(self.Xtr, mtr))
+                                self._train_mask = (mtr, self._apply(scen_tr, self.Xtr, mtr))
                                 self._train_mask_key = tk
                             mtr, Xtr_m = self._train_mask
                         else:
@@ -488,13 +544,32 @@ class Runner:
         self.flush()
         log(f"Finished {n_done} new runs in {time.time() - t_start:.0f}s -> {self.res_path}")
 
+    def _save_preds(self, inject, seed, scen, rate, model, strat, pred, mobs):
+        """preds/<run>.npz: predicted class code per test flow (index into classes), visible gap flag,
+        attacker-manipulated flag. preds/test_index.parquet holds ts and label in the same order."""
+        d = self.out / "preds"
+        if not (d / "test_index.parquet").exists():
+            d.mkdir(exist_ok=True)
+            pd.DataFrame({"ts": self.ts_te, "label": self.yte.to_numpy()}).to_parquet(d / "test_index.parquet")
+            (d / "classes.json").write_text(json.dumps(self.classes))
+        code = {k: i for i, k in enumerate(self.classes)}
+        p = np.array([code.get(x, -1) for x in np.asarray(pred).astype(str)], dtype=np.int8)
+        adv = getattr(self, "_adv_rows", None)
+        adv = np.zeros(len(p), bool) if adv is None else np.asarray(adv, bool)
+        name = "__".join([inject, str(seed), scen, f"{rate:g}", model, strat])
+        name = re.sub(r"[^A-Za-z0-9_.@+~=-]", "_", name)
+        np.savez_compressed(d / f"{name}.npz", pred=p, gap=mobs.any(axis=1), adv=adv)
+
     def _one(self, inject, seed, scen, rate, model, strat, Xtr_m, Xte_m, mte, mtr):
         c = self.cfg
         cols = list(self.enc.columns)
         dropped = []
         mode, _ = parse_inject(inject)
+        silent = split_struct(scen)[1]
+        # what the pipeline can SEE as missing: nothing when the loss is silent (~struct)
+        mobs = np.zeros_like(mte) if silent else mte
         if strat == "drop_retrain":
-            ref = mtr if (mode == "both" and mtr is not None) else mte
+            ref = (np.zeros_like(mtr) if silent else mtr) if (mode == "both" and mtr is not None) else mobs
             frac = ref.mean(axis=0)
             dropped = [col for col, f in zip(cols, frac) if f > c.drop_threshold]
             if len(dropped) == len(cols):  # nothing left to retrain on -> behave like median
@@ -534,7 +609,7 @@ class Runner:
         if tk not in self.te_cache:
             t0 = time.time()
             Xt = imp.transform(Xte_m[cols], self.ts_te)
-            self.te_cache[tk] = (Xt, time.time() - t0, self._imp_error(Xt, cols, mte))
+            self.te_cache[tk] = (Xt, time.time() - t0, self._imp_error(Xt, cols, mobs))
         Xte_t, imp_s, imp_err = self.te_cache[tk]
         t0 = time.time()
         pred = m.predict(Xte_t)
@@ -547,7 +622,9 @@ class Runner:
                "fit_s": round(fit_s, 2), "eval_s": round(ev_s, 2),
                "impute_s": round(imp_s, 2), "imputer_fit_s": round(imp_fit_s, 2), **imp_err}
         rec.update(metrics(self.yte, pred, self.classes, self.major))
-        rec.update(self._adv_metrics(pred, mte))
+        rec.update(self._adv_metrics(pred, mobs))
+        if c.save_preds:
+            self._save_preds(inject, seed, scen, rate, model, strat, pred, mobs)
         if rate == 0 and strat == "median":
             from sklearn.metrics import confusion_matrix
             cm = pd.DataFrame(confusion_matrix(self.yte, pred, labels=self.classes),
